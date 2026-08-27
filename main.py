@@ -67,7 +67,7 @@ WS_URL = "wss://backend.scesport.com/socket.io/?EIO=4&transport=websocket"
 BASE_USERNAME = os.getenv("SCE_BASE_USERNAME", "AYMAN")
 ACCOUNT_START = int(os.getenv("SCE_ACCOUNT_START", "1"))
 ACCOUNT_END = int(os.getenv("SCE_ACCOUNT_END", "200"))
-ACCOUNT_PASSWORD = os.getenv("SCE_ACCOUNT_PASSWORD", "")
+ACCOUNT_PASSWORD = os.getenv("SCE_ACCOUNT_PASSWORD", "Zz111222&")
 
 SQUAD_NAME_PREFIX = os.getenv("SCE_SQUAD_NAME_PREFIX", "AYMAN777x")
 BANNER_ITEM_ID = "69cdd61dcf7667d36e1559ea"
