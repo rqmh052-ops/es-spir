@@ -52,8 +52,8 @@ from telegram.ext import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-BOT_TOKEN = os.getenv("SCE_BOT_TOKEN", "8737177889:AAGnnxZq9Yyptc1cdLTpEv5FoNbT5Jn8SQY")
-ADMIN_ID = int(os.getenv("SCE_ADMIN_ID", "8287678319"))
+BOT_TOKEN = os.getenv("SCE_BOT_TOKEN", "PUT_NEW_TELEGRAM_BOT_TOKEN_HERE")
+ADMIN_ID = int(os.getenv("SCE_ADMIN_ID", "123456789"))
 
 BASE_URL = "https://backend.scesport.com"
 LOGIN_URL = f"{BASE_URL}/api/users/user-login"
@@ -67,7 +67,7 @@ WS_URL = "wss://backend.scesport.com/socket.io/?EIO=4&transport=websocket"
 BASE_USERNAME = os.getenv("SCE_BASE_USERNAME", "AYMAN")
 ACCOUNT_START = int(os.getenv("SCE_ACCOUNT_START", "1"))
 ACCOUNT_END = int(os.getenv("SCE_ACCOUNT_END", "200"))
-ACCOUNT_PASSWORD = os.getenv("SCE_ACCOUNT_PASSWORD", "Zz111222&")
+ACCOUNT_PASSWORD = os.getenv("SCE_ACCOUNT_PASSWORD", "")
 
 SQUAD_NAME_PREFIX = os.getenv("SCE_SQUAD_NAME_PREFIX", "AYMAN777x")
 BANNER_ITEM_ID = "69cdd61dcf7667d36e1559ea"
