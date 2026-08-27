@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import random
+import re
 import string
 import threading
 import time
@@ -73,6 +74,7 @@ SQUAD_NAME_PREFIX = os.getenv("SCE_SQUAD_NAME_PREFIX", "AYMAN777x")
 BANNER_ITEM_ID = "69cdd61dcf7667d36e1559ea"
 
 IMAGE_PATH = Path(__file__).with_name("squad-avatar.jpeg")
+STATE_PATH = Path(os.getenv("SCE_STATE_PATH", "squad_state.json"))
 
 REQUEST_TIMEOUT = (8, 20)
 MAX_HTTP_WORKERS = 10
@@ -158,7 +160,7 @@ def json_obj(response: requests.Response) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def make_slug(length: int = 8) -> str:
+def make_slug(length: int = 5) -> str:
     chars = string.ascii_lowercase + string.digits
     return "".join(random.choices(chars, k=length))
 
@@ -999,6 +1001,119 @@ class SquadWorker:
                 self.runtime.last_error = f"health exception: {exc}"
 
 
+
+# ---------------------------------------------------------------------------
+# Persistent managed-clan state (small JSON file, no SQL/SQLite)
+# ---------------------------------------------------------------------------
+
+STATE_LOCK = threading.RLock()
+
+
+def _empty_state() -> Dict[str, Any]:
+    return {"version": 1, "accounts": {}}
+
+
+def load_state() -> Dict[str, Any]:
+    with STATE_LOCK:
+        if not STATE_PATH.exists():
+            return _empty_state()
+        try:
+            raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return _empty_state()
+            accounts = raw.get("accounts")
+            if not isinstance(accounts, dict):
+                raw["accounts"] = {}
+            raw.setdefault("version", 1)
+            return raw
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("Cannot read state file %s: %s", STATE_PATH, exc)
+            return _empty_state()
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(STATE_PATH.suffix + ".tmp")
+    with STATE_LOCK:
+        tmp.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp, STATE_PATH)
+
+
+def get_managed_record(account_no: int) -> Optional[Dict[str, Any]]:
+    state = load_state()
+    record = state.get("accounts", {}).get(str(account_no))
+    return record if isinstance(record, dict) else None
+
+
+def is_managed_squad(account_no: int, squad: Optional[Dict[str, Any]]) -> bool:
+    if not squad:
+        return False
+    record = get_managed_record(account_no)
+    if not record:
+        return False
+    saved_id = str(record.get("squad_id") or "")
+    current_id = str(squad.get("_id") or "")
+    return bool(saved_id and current_id and saved_id == current_id)
+
+
+def remember_managed_squad(
+    account_no: int,
+    username: str,
+    squad_id: str,
+    squad_name: str,
+) -> None:
+    state = load_state()
+    accounts = state.setdefault("accounts", {})
+    accounts[str(account_no)] = {
+        "account_no": account_no,
+        "username": str(username),
+        "squad_id": str(squad_id),
+        "squad_name": str(squad_name),
+        "created_at": now_ts(),
+    }
+    save_state(state)
+
+
+def forget_managed_squad(account_no: int) -> None:
+    state = load_state()
+    accounts = state.get("accounts", {})
+    if str(account_no) in accounts:
+        accounts.pop(str(account_no), None)
+        save_state(state)
+
+
+def managed_records() -> List[Dict[str, Any]]:
+    state = load_state()
+    records = [
+        value for value in state.get("accounts", {}).values()
+        if isinstance(value, dict) and value.get("account_no") is not None
+    ]
+    return sorted(records, key=lambda x: int(x.get("account_no", 0)))
+
+
+def next_squad_name() -> str:
+    used_numbers: set[int] = set()
+    for record in managed_records():
+        name = str(record.get("squad_name") or "")
+        match = re.search(rf"^{re.escape(SQUAD_NAME_PREFIX)}(\d+)$", name)
+        if match:
+            used_numbers.add(int(match.group(1)))
+
+    with RUNTIMES_LOCK:
+        for runtime in RUNTIMES.values():
+            match = re.search(rf"^{re.escape(SQUAD_NAME_PREFIX)}(\d+)$", runtime.squad_name)
+            if match:
+                used_numbers.add(int(match.group(1)))
+
+    idx = 1
+    while idx in used_numbers:
+        idx += 1
+    return f"{SQUAD_NAME_PREFIX}{idx}"
+
+
 # ---------------------------------------------------------------------------
 # Runtime management
 # ---------------------------------------------------------------------------
@@ -1116,150 +1231,276 @@ def apply_probe(number: int, status: str, client: Optional[SCEClient], token: Op
     return runtime
 
 
-def scan_all_accounts() -> Tuple[List[AccountRuntime], Dict[str, int]]:
+
+def scan_accounts(limit: int, progress: Optional[Any] = None) -> Tuple[List[AccountRuntime], Dict[str, int]]:
+    """Read-only sequential scan of the first `limit` accounts."""
+    if limit <= 0:
+        return [], classify_stats()
     if not SCAN_LOCK.acquire(blocking=False):
         return list(RUNTIMES.values()), {"busy": 1}
+
     try:
         stats = classify_stats()
         discovered: List[AccountRuntime] = []
-        # Do not leak the old state into a second scan.
-        clear_runtimes()
 
-        numbers = list(range(ACCOUNT_START, ACCOUNT_END + 1))
-        with ThreadPoolExecutor(max_workers=MAX_HTTP_WORKERS) as pool:
-            futures = {pool.submit(probe_account, n): n for n in numbers}
-            results = [future.result() for future in as_completed(futures)]
+        end_number = min(ACCOUNT_START + limit - 1, ACCOUNT_END)
+        for number in range(ACCOUNT_START, end_number + 1):
+            if not RUNNING:
+                break
 
-        results.sort(key=lambda x: x[0])
-        for number, status, client, token, squad, detail in results:
-            runtime = apply_probe(
-                number, status, client, token, squad, detail, stats
-            )
+            result = probe_account(number)
+            number, status, client, token, squad, detail = result
+            runtime = apply_probe(number, status, client, token, squad, detail, stats)
+
+            if status == "bad_password":
+                action = "🔐 كلمة المرور خاطئة"
+            elif status == "missing":
+                action = "🆕 الحساب غير موجود"
+            elif status != "ok":
+                action = f"⚠️ خطأ: {detail}"
+            elif squad:
+                action = f"🏰 لديه كلان: <code>{safe_html(squad.get('name') or '?')}</code>"
+            else:
+                action = "⭕ بدون كلان"
+
             if runtime:
                 discovered.append(runtime)
                 register_runtime(runtime)
+
+            if progress:
+                progress(
+                    account_no=number,
+                    stats=stats.copy(),
+                    action=action,
+                    last_account=number,
+                )
+
         return discovered, stats
     finally:
         SCAN_LOCK.release()
 
 
-def create_requested_squads(wanted: int) -> Tuple[List[Dict[str, Any]], Dict[str, int], str]:
+def create_requested_squads(
+    wanted: int,
+    progress: Optional[Any] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int], str]:
+    """
+    Create exactly `wanted` NEW managed clans.
+
+    Rules:
+    - Sequentially inspect accounts and stop as soon as `wanted` new clans exist.
+    - Existing clan whose exact squad_id is in our JSON state is protected.
+    - Existing clan not in our JSON state is deleted, then a new clan is created.
+    - Squad creation request follows the original script, including a 5-char slug,
+      bannerItemId, and the supplied squad image.
+    """
     if not CREATE_LOCK.acquire(blocking=False):
         return [], {"busy": 1}, "هناك عملية إنشاء تعمل بالفعل."
+
     try:
         stats = classify_stats()
-        stats.update({"create_failures": 0})
+        stats.update({"create_failures": 0, "delete_failures": 0, "_created_now": 0})
         created: List[Dict[str, Any]] = []
         image = load_image()
 
-        # Probe in parallel first; create only on accounts proven to be empty.
-        candidates: List[Tuple[int, SCEClient, str]] = []
-        numbers = list(range(ACCOUNT_START, ACCOUNT_END + 1))
-        with ThreadPoolExecutor(max_workers=MAX_HTTP_WORKERS) as pool:
-            futures = {pool.submit(probe_account, n): n for n in numbers}
-            for future in as_completed(futures):
-                if not RUNNING:
-                    break
-                number, status, client, token, squad, detail = future.result()
-                stats["checked"] += 1
-                if status == "bad_password":
-                    stats["bad_password"] += 1
-                elif status == "missing":
-                    stats["missing"] += 1
-                elif status != "ok" or client is None or token is None:
-                    stats["errors"] += 1
-                else:
-                    stats["login_ok"] += 1
-                    if squad:
-                        stats["with_squad"] += 1
-                        client.close()
-                    else:
-                        stats["without_squad"] += 1
-                        candidates.append((number, client, token))
+        for number in range(ACCOUNT_START, ACCOUNT_END + 1):
+            if len(created) >= wanted or not RUNNING:
+                break
 
-        candidates.sort(key=lambda x: x[0])
-        if not candidates:
-            return created, stats, "لم توجد حسابات متاحة بدون كلان."
+            username = account_name(number)
+            client = SCEClient()
 
-        def do_create(item: Tuple[int, SCEClient, str]) -> Tuple[int, SCEClient, str, bool, str, Optional[str]]:
-            number, client, token = item
-            if not RUNNING:
-                return number, client, token, False, "تم إيقاف العملية.", None
-            name = f"{SQUAD_NAME_PREFIX}{number}"
-            ok, detail, squad_id = client.create_squad(token, name, image)
-            return number, client, token, ok, detail, squad_id
-
-        # Create in bounded waves. A wave never contains more accounts than the
-        # remaining requested count, so successful responses can never exceed `wanted`.
-        position = 0
-        while position < len(candidates) and len(created) < wanted and RUNNING:
-            remaining = wanted - len(created)
-            batch = candidates[position: position + remaining]
-            position += len(batch)
-            with ThreadPoolExecutor(max_workers=min(remaining, 8)) as pool:
-                futures = [pool.submit(do_create, item) for item in batch]
-                for future in as_completed(futures):
-                    number, client, token, ok, detail, squad_id = future.result()
-                    username = account_name(number)
-                    if not ok:
-                        stats["create_failures"] += 1
-                        client.close()
-                        continue
-
-                    squad_name = f"{SQUAD_NAME_PREFIX}{number}"
-                    runtime = AccountRuntime(
+            def emit(action: str) -> None:
+                stats["_created_now"] = len(created)
+                if progress:
+                    progress(
                         account_no=number,
-                        username=username,
-                        token=token,
-                        client=client,
-                        squad_id=str(squad_id or ""),
-                        squad_name=squad_name,
-                    )
-                    register_runtime(runtime)
-                    created.append(
-                        {
-                            "username": username,
-                            "squad_name": squad_name,
-                            "squad_id": str(squad_id or "?"),
-                        }
+                        stats=stats.copy(),
+                        action=action,
+                        last_account=number,
                     )
 
-        # Any successfully probed account not used for creation must be closed.
-        used = {str(x["username"]) for x in created}
-        for number, client, _ in candidates:
-            if account_name(number) not in used:
-                # If it has just been registered, do not close it here.
-                with RUNTIMES_LOCK:
-                    is_live = number in RUNTIMES
-                if not is_live:
+            emit(f"🔎 جاري فحص الحساب {username}")
+            status, value = client.login(username, ACCOUNT_PASSWORD)
+            stats["checked"] += 1
+
+            if status == "bad_password":
+                stats["bad_password"] += 1
+                emit(f"🔐 {username} — كلمة المرور خاطئة")
+                client.close()
+                continue
+            if status == "missing":
+                stats["missing"] += 1
+                emit(f"🆕 {username} — الحساب غير موجود")
+                client.close()
+                continue
+            if status != "ok":
+                stats["errors"] += 1
+                emit(f"⚠️ {username} — فشل تسجيل الدخول: {value}")
+                client.close()
+                continue
+
+            stats["login_ok"] += 1
+            token = value
+            emit(f"✅ {username} — Login ناجح، جاري فحص الكلان")
+
+            squad, error = client.get_squad(token)
+            if error == "AUTH_EXPIRED":
+                status2, value2 = client.login(username, ACCOUNT_PASSWORD)
+                if status2 != "ok":
+                    stats["errors"] += 1
+                    emit(f"⚠️ {username} — انتهت الجلسة وفشل إعادة الدخول")
                     client.close()
+                    continue
+                token = value2
+                squad, error = client.get_squad(token)
 
-        note = "" if len(created) >= wanted else "انتهت الحسابات المتاحة قبل الوصول للعدد المطلوب."
+            if error:
+                stats["errors"] += 1
+                emit(f"⚠️ {username} — فشل فحص الكلان: {error}")
+                client.close()
+                continue
+
+            if squad:
+                stats["with_squad"] += 1
+                current_id = str(squad.get("_id") or "")
+                current_name = str(squad.get("name") or "?")
+
+                if is_managed_squad(number, squad):
+                    emit(
+                        f"🛡️ {username} — "
+                        f"الكلان مُسجّل في JSON، لن يتم حذفه: "
+                        f"{current_name}"
+                    )
+                    if current_id:
+                        runtime = AccountRuntime(
+                            account_no=number,
+                            username=username,
+                            token=token,
+                            client=client,
+                            squad_id=current_id,
+                            squad_name=current_name,
+                        )
+                        register_runtime(runtime)
+                    else:
+                        client.close()
+                    continue
+
+                emit(
+                    f"🗑️ {username} — "
+                    f"كلان غير مُسجّل: {current_name}، جاري الحذف"
+                )
+                deleted, delete_detail = client.delete_squad(token)
+                if not deleted:
+                    stats["delete_failures"] += 1
+                    stats["errors"] += 1
+                    emit(
+                        f"❌ {username} — "
+                        f"فشل حذف الكلان: {delete_detail}"
+                    )
+                    client.close()
+                    continue
+
+                emit(
+                    f"✅ {username} — "
+                    f"تم حذف الكلان القديم، جاري إنشاء الكلان المطلوب"
+                )
+            else:
+                stats["without_squad"] += 1
+                emit(f"⭕ {username} — بدون كلان، جاهز للإنشاء")
+
+            squad_name = next_squad_name()
+            emit(
+                f"🏗️ {username} — "
+                f"جاري إنشاء {squad_name}"
+            )
+            ok, detail, squad_id = client.create_squad(token, squad_name, image)
+
+            if not ok or not squad_id:
+                stats["create_failures"] += 1
+                emit(
+                    f"❌ {username} — "
+                    f"فشل إنشاء {squad_name}: {detail}"
+                )
+                client.close()
+                continue
+
+            remember_managed_squad(number, username, str(squad_id), squad_name)
+            runtime = AccountRuntime(
+                account_no=number,
+                username=username,
+                token=token,
+                client=client,
+                squad_id=str(squad_id),
+                squad_name=squad_name,
+            )
+            register_runtime(runtime)
+
+            created.append(
+                {
+                    "username": username,
+                    "account_no": number,
+                    "squad_name": squad_name,
+                    "squad_id": str(squad_id),
+                }
+            )
+            stats["_created_now"] = len(created)
+
+            emit(
+                f"✅ {username} — "
+                f"تم إنشاء الكلان: {squad_name} "
+                f"(ID: {squad_id})"
+            )
+
+        if len(created) >= wanted:
+            note = ""
+        elif not RUNNING:
+            note = "تم إيقاف العملية قبل الوصول للعدد المطلوب."
+        else:
+            note = "انتهت الحسابات المتاحة قبل الوصول للعدد المطلوب."
+
         return created, stats, note
     finally:
         CREATE_LOCK.release()
+
+
+def _login_for_account(account_no: int) -> Tuple[Optional[SCEClient], Optional[str], str]:
+    username = account_name(account_no)
+    client = SCEClient()
+    status, value = client.login(username, ACCOUNT_PASSWORD)
+    if status != "ok":
+        client.close()
+        return None, None, f"تسجيل الدخول لـ {username} فشل: {value}"
+
+    token = value
+    squad, error = client.get_squad(token)
+    if error == "AUTH_EXPIRED":
+        status, value = client.login(username, ACCOUNT_PASSWORD)
+        if status != "ok":
+            client.close()
+            return None, None, f"إعادة تسجيل الدخول لـ {username} فشلت: {value}"
+        token = value
+        squad, error = client.get_squad(token)
+
+    if error:
+        client.close()
+        return None, None, f"فشل فحص الكلان: {error}"
+    return client, token, ""
 
 
 def delete_squad(account_no: int) -> Tuple[bool, str]:
     lock = account_lock(account_no)
     if not lock.acquire(blocking=False):
         return False, "هناك عملية أخرى تعمل على هذا الحساب."
+
     try:
         username = account_name(account_no)
-        client = SCEClient()
-        status, value = client.login(username, ACCOUNT_PASSWORD)
-        if status != "ok":
-            client.close()
-            return False, f"تسجيل الدخول لـ {username} فشل: {value}"
+        client, token, error = _login_for_account(account_no)
+        if error:
+            return False, error
+        assert client is not None and token is not None
 
-        token = value
         squad, error = client.get_squad(token)
-        if error == "AUTH_EXPIRED":
-            status, token = client.login(username, ACCOUNT_PASSWORD)
-            if status != "ok":
-                client.close()
-                return False, f"إعادة تسجيل الدخول لـ {username} فشلت: {token}"
-            squad, error = client.get_squad(token)
         if error:
             client.close()
             return False, f"فشل فحص الكلان: {error}"
@@ -1270,7 +1511,9 @@ def delete_squad(account_no: int) -> Tuple[bool, str]:
         name = str(squad.get("name") or "?")
         ok, detail = client.delete_squad(token)
         client.close()
+
         if ok:
+            forget_managed_squad(account_no)
             unregister_runtime(account_no)
             return True, f"تم حذف الكلان {name} من {username}."
         return False, detail
@@ -1281,6 +1524,55 @@ def delete_squad(account_no: int) -> Tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Broadcast / notifications
 # ---------------------------------------------------------------------------
+
+
+
+def restore_persisted_runtimes() -> None:
+    """Reconnect only accounts/clans that are present in the JSON state."""
+    for record in managed_records():
+        try:
+            account_no = int(record.get("account_no"))
+        except (TypeError, ValueError):
+            continue
+
+        username = account_name(account_no)
+        client = SCEClient()
+        status, value = client.login(username, ACCOUNT_PASSWORD)
+        if status != "ok":
+            client.close()
+            log.warning("[%s] persisted-clan login failed: %s", username, value)
+            continue
+
+        token = value
+        squad, error = client.get_squad(token)
+        if error == "AUTH_EXPIRED":
+            status, value = client.login(username, ACCOUNT_PASSWORD)
+            if status != "ok":
+                client.close()
+                continue
+            token = value
+            squad, error = client.get_squad(token)
+
+        if error:
+            client.close()
+            continue
+        if not squad:
+            client.close()
+            forget_managed_squad(account_no)
+            continue
+        if not is_managed_squad(account_no, squad):
+            client.close()
+            continue
+
+        runtime = AccountRuntime(
+            account_no=account_no,
+            username=username,
+            token=token,
+            client=client,
+            squad_id=str(squad.get("_id") or record.get("squad_id") or ""),
+            squad_name=str(squad.get("name") or record.get("squad_name") or "?"),
+        )
+        register_runtime(runtime)
 
 
 def live_runtimes() -> List[AccountRuntime]:
@@ -1539,30 +1831,38 @@ def squad_detail_menu(account_no: int) -> InlineKeyboardMarkup:
 
 
 def delete_list_text(page: int = 0) -> str:
-    runtimes = live_runtimes()
-    pages = max(1, (len(runtimes) + PAGE_SIZE - 1) // PAGE_SIZE)
+    records = managed_records()
+    pages = max(1, (len(records) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
     return (
         "🗑️ <b>حذف كلان</b>\n\n"
-        "اختر الكلان، ثم سيظهر تأكيد قبل التنفيذ.\n\n"
+        "القائمة مبنية على الكلانات التي أنشأها البوت والمسجلة في JSON.\n"
+        "الحذف اليدوي يزيل الحماية من سجل الحساب أيضًا.\n\n"
+        f"الإجمالي: <b>{len(records)}</b>\n"
         f"الصفحة <b>{page+1}</b>/<b>{pages}</b>"
     )
 
 
-def delete_list_menu(page: int) -> InlineKeyboardMarkup:
-    runtimes = live_runtimes()
-    pages = max(1, (len(runtimes) + PAGE_SIZE - 1) // PAGE_SIZE)
+def delete_list_menu(page: int = 0) -> InlineKeyboardMarkup:
+    records = managed_records()
+    pages = max(1, (len(records) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    current = runtimes[page * PAGE_SIZE : page * PAGE_SIZE + PAGE_SIZE]
-    rows = [
-        [
-            InlineKeyboardButton(
-                f"🗑️ {r.squad_name[:22]}",
-                callback_data=f"delete_confirm:{r.account_no}",
-            )
-        ]
-        for r in current
-    ]
+    current = records[page * PAGE_SIZE : page * PAGE_SIZE + PAGE_SIZE]
+    rows = []
+    for record in current:
+        try:
+            account_no = int(record.get("account_no"))
+        except (TypeError, ValueError):
+            continue
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🗑️ {str(record.get('squad_name') or '?')[:22]}",
+                    callback_data=f"delete_confirm:{account_no}",
+                )
+            ]
+        )
+
     nav: List[InlineKeyboardButton] = []
     if page > 0:
         nav.append(InlineKeyboardButton("◀️", callback_data=f"delete_list:{page-1}"))
@@ -1572,7 +1872,6 @@ def delete_list_menu(page: int) -> InlineKeyboardMarkup:
         rows.append(nav)
     rows.append([InlineKeyboardButton("🔙 الرئيسية", callback_data="home")])
     return InlineKeyboardMarkup(rows)
-
 
 def confirm_delete_menu(account_no: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -1631,7 +1930,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update):
         return
     # Reset transient states whenever /start is used.
-    for key in ("await_create_count", "await_announcement", "await_announcement_one"):
+    for key in ("await_create_count", "await_scan_count", "await_announcement", "await_announcement_one"):
         context.user_data.pop(key, None)
     await send_new_panel(update, context)
 
@@ -1662,19 +1961,15 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await edit_panel(query, main_text(), main_menu())
             return
 
-        # Starting means: keep the current live set if present; otherwise discover it.
-        await edit_panel(query, "🟡 <b>تهيئة النظام...</b>\nجاري التأكد من الحسابات والكلانات ثم تشغيل الجلسات.", back_menu("home"))
+        # Starting after a restart restores only clans recorded by our JSON state.
+        await edit_panel(
+            query,
+            "🟡 <b>تهيئة النظام...</b>\nجاري استعادة الكلانات المُدارة من ملف JSON فقط.",
+            back_menu("home"),
+        )
         try:
             if not live_runtimes():
-                discovered, _ = await asyncio.to_thread(scan_all_accounts)
-                if not discovered:
-                    RUNNING = True
-                    await edit_panel(
-                        query,
-                        "🟡 النظام يعمل، لكن لم يتم العثور على كلان حالي.\nاستخدم ➕ إنشاء كلانات أو 🔎 الفحص.",
-                        main_menu(),
-                    )
-                    return
+                restore_persisted_runtimes()
             for runtime in live_runtimes():
                 if runtime.worker:
                     runtime.worker.start()
@@ -1713,38 +2008,17 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if CURRENT_SCAN_TASK and not CURRENT_SCAN_TASK.done():
             await edit_panel(query, "⏳ هناك فحص يعمل بالفعل...", main_menu())
             return
-        await edit_panel(query, "🔎 <b>فحص مباشر...</b>\nيتم فحص الحسابات بالتوازي مع الحفاظ على جلسة مستقلة لكل حساب.", back_menu("home"))
 
-        async def scan_job() -> None:
-            global CURRENT_SCAN_TASK
-            try:
-                discovered, stats = await asyncio.to_thread(scan_all_accounts)
-                if stats.get("busy"):
-                    return
-                lines = [
-                    "🔎 <b>نتيجة الفحص المباشر</b>",
-                    "",
-                    f"✅ Login ناجح: <b>{stats['login_ok']}</b>",
-                    f"🏰 لديها كلان: <b>{stats['with_squad']}</b>",
-                    f"⭕ بدون كلان: <b>{stats['without_squad']}</b>",
-                    f"🔐 كلمة مرور خاطئة: <b>{stats['bad_password']}</b>",
-                    f"🆕 غير موجود: <b>{stats['missing']}</b>",
-                    f"⚠️ أخطاء: <b>{stats['errors']}</b>",
-                    "",
-                    f"🏰 الكلانات المُدارة الآن: <b>{len(discovered)}</b>",
-                ]
-                if discovered:
-                    lines.append("")
-                    lines.append("اختر من لوحة الكلانات لعرض كل كلان بشكل منفصل.")
-                    markup = squad_list_menu(0)
-                else:
-                    markup = main_menu()
-                    lines.append("\nلم يتم العثور على كلان قابل للإدارة.")
-                await query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
-            except Exception as exc:
-                await query.edit_message_text(f"❌ فشل الفحص:\n{safe_html(exc)}", parse_mode="HTML", reply_markup=main_menu())
-
-        CURRENT_SCAN_TASK = asyncio.create_task(scan_job())
+        context.user_data.clear()
+        context.user_data["await_scan_count"] = True
+        await edit_panel(
+            query,
+            "🔎 <b>فحص الحسابات</b>\n\n"
+            "أرسل عدد الحسابات التي تريد فحصها.\n"
+            "سيبدأ من الحساب الأول في النطاق ويتوقف عند العدد الذي تحدده.\n\n"
+            "مثال: <code>20</code>",
+            back_menu("home"),
+        )
         return
 
     if action == "create":
@@ -1812,15 +2086,22 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         with RUNTIMES_LOCK:
             runtime = RUNTIMES.get(account_no)
-        if not runtime:
-            await edit_panel(query, "❌ الكلان لم يعد موجودًا.", back_menu("delete_list:0"))
+        record = get_managed_record(account_no)
+        if runtime:
+            squad_name = runtime.squad_name
+            username = runtime.username
+        elif record:
+            squad_name = str(record.get("squad_name") or "?")
+            username = account_name(account_no)
+        else:
+            await edit_panel(query, "❌ الكلان غير مسجل في قائمة الإدارة.", back_menu("delete_list:0"))
             return
         await edit_panel(
             query,
             "⚠️ <b>تأكيد الحذف</b>\n\n"
-            f"🏰 الكلان: <code>{safe_html(runtime.squad_name)}</code>\n"
-            f"👤 الحساب: <code>{safe_html(runtime.username)}</code>\n\n"
-            "سيتم تنفيذ DELETE على الكلان المحدد.",
+            f"🏰 الكلان: <code>{safe_html(squad_name)}</code>\n"
+            f"👤 الحساب: <code>{safe_html(username)}</code>\n\n"
+            "سيتم تنفيذ DELETE ثم إزالة الحساب من سجل JSON.",
             confirm_delete_menu(account_no),
         )
         return
@@ -1843,15 +2124,127 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     text = (update.effective_message.text or "").strip()
 
+    if context.user_data.pop("await_scan_count", False):
+        try:
+            requested_scan = int(text)
+        except ValueError:
+            await update.effective_message.reply_text("❌ أرسل رقمًا صحيحًا فقط.")
+            context.user_data["await_scan_count"] = True
+            return
+
+        max_possible = ACCOUNT_END - ACCOUNT_START + 1
+        if requested_scan < 1 or requested_scan > max_possible:
+            await update.effective_message.reply_text(
+                f"❌ العدد يجب أن يكون بين 1 و{max_possible}."
+            )
+            context.user_data["await_scan_count"] = True
+            return
+        if not RUNNING:
+            await update.effective_message.reply_text("🔴 النظام متوقف.")
+            return
+        if CURRENT_SCAN_TASK and not CURRENT_SCAN_TASK.done():
+            await update.effective_message.reply_text("⚠️ هناك فحص يعمل بالفعل.")
+            return
+
+        progress_message = await update.effective_message.reply_text(
+            f"🔎 <b>فحص الحسابات</b>\n\n"
+            f"المطلوب: <b>{requested_scan}</b>\n"
+            f"الحساب الحالي: —\n"
+            f"✅ Login ناجح: <b>0</b>\n"
+            f"🏰 لديها كلان: <b>0</b>\n"
+            f"⭕ بدون كلان: <b>0</b>\n"
+            f"🔐 كلمة مرور خاطئة: <b>0</b>\n"
+            f"🆕 غير موجود: <b>0</b>\n"
+            f"⚠️ أخطاء: <b>0</b>\n\n"
+            "جاري البدء...",
+            parse_mode="HTML",
+            reply_markup=back_menu("home"),
+        )
+
+        def progress_sync(**payload: Any) -> None:
+            loop = NOTIFY_LOOP
+            if not loop or not loop.is_running():
+                return
+            stats = payload.get("stats") or {}
+            action = str(payload.get("action") or "")
+            account_no = payload.get("account_no")
+            account_text = account_name(int(account_no)) if account_no is not None else "—"
+            content = (
+                "🔎 <b>فحص الحسابات</b>\n\n"
+                f"المطلوب: <b>{requested_scan}</b>\n"
+                f"الحساب الحالي: <code>{safe_html(account_text)}</code>\n"
+                f"{safe_html(action, 1200)}\n\n"
+                f"✅ Login ناجح: <b>{stats.get('login_ok', 0)}</b>\n"
+                f"🏰 لديها كلان: <b>{stats.get('with_squad', 0)}</b>\n"
+                f"⭕ بدون كلان: <b>{stats.get('without_squad', 0)}</b>\n"
+                f"🔐 كلمة مرور خاطئة: <b>{stats.get('bad_password', 0)}</b>\n"
+                f"🆕 غير موجود: <b>{stats.get('missing', 0)}</b>\n"
+                f"⚠️ أخطاء: <b>{stats.get('errors', 0)}</b>"
+            )
+            future = asyncio.run_coroutine_threadsafe(
+                progress_message.edit_text(
+                    content, parse_mode="HTML", reply_markup=back_menu("home")
+                ),
+                loop,
+            )
+            try:
+                future.result(timeout=20)
+            except Exception:
+                pass
+
+        async def scan_job() -> None:
+            global CURRENT_SCAN_TASK
+            try:
+                discovered, stats = await asyncio.to_thread(
+                    scan_accounts, requested_scan, progress_sync
+                )
+                lines = [
+                    "🔎 <b>نتيجة الفحص</b>",
+                    "",
+                    f"حسابات مفحوصة: <b>{stats['checked']}</b>",
+                    f"✅ Login ناجح: <b>{stats['login_ok']}</b>",
+                    f"🏰 لديها كلان: <b>{stats['with_squad']}</b>",
+                    f"⭕ بدون كلان: <b>{stats['without_squad']}</b>",
+                    f"🔐 كلمة مرور خاطئة: <b>{stats['bad_password']}</b>",
+                    f"🆕 غير موجود: <b>{stats['missing']}</b>",
+                    f"⚠️ أخطاء: <b>{stats['errors']}</b>",
+                    "",
+                    f"🏰 الكلانات المكتشفة: <b>{len(discovered)}</b>",
+                ]
+                await progress_message.edit_text(
+                    "\n".join(lines),
+                    parse_mode="HTML",
+                    reply_markup=(squad_list_menu(0) if discovered else main_menu()),
+                )
+            except asyncio.CancelledError:
+                await progress_message.edit_text(
+                    "⏹️ <b>تم إيقاف الفحص.</b>",
+                    parse_mode="HTML",
+                    reply_markup=main_menu(),
+                )
+            except Exception as exc:
+                await progress_message.edit_text(
+                    f"❌ <b>فشل الفحص:</b>\n{safe_html(exc)}",
+                    parse_mode="HTML",
+                    reply_markup=main_menu(),
+                )
+
+        CURRENT_SCAN_TASK = asyncio.create_task(scan_job())
+        return
+
     if context.user_data.pop("await_create_count", False):
         try:
             wanted = int(text)
         except ValueError:
             await update.effective_message.reply_text("❌ أرسل رقمًا صحيحًا فقط.")
+            context.user_data["await_create_count"] = True
             return
+
         max_possible = ACCOUNT_END - ACCOUNT_START + 1
         if wanted < 1 or wanted > max_possible:
-            await update.effective_message.reply_text(f"❌ العدد يجب أن يكون بين 1 و{max_possible}.")
+            await update.effective_message.reply_text(
+                f"❌ العدد يجب أن يكون بين 1 و{max_possible}."
+            )
             context.user_data["await_create_count"] = True
             return
         if not RUNNING:
@@ -1861,12 +2254,68 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await update.effective_message.reply_text("⚠️ هناك عملية إنشاء تعمل بالفعل.")
             return
 
-        await update.effective_message.reply_text(f"⏳ بدء إنشاء {wanted} كلان...")
+        progress_message = await update.effective_message.reply_text(
+            f"🏰 <b>إنشاء الكلانات</b>\n\n"
+            f"المطلوب: <b>{wanted}</b>\n"
+            f"تم إنشاؤه: <b>0</b>\n"
+            f"حسابات مفحوصة: <b>0</b>\n"
+            f"Login ناجح: <b>0</b>\n"
+            f"بدون كلان: <b>0</b>\n"
+            f"لديها كلان: <b>0</b>\n"
+            f"كلمة مرور خاطئة: <b>0</b>\n"
+            f"غير موجود: <b>0</b>\n"
+            f"أخطاء: <b>0</b>\n"
+            f"فشل إنشاء: <b>0</b>\n"
+            f"فشل حذف: <b>0</b>\n\n"
+            "جاري البدء...",
+            parse_mode="HTML",
+            reply_markup=back_menu("home"),
+        )
+
+        def progress_sync(**payload: Any) -> None:
+            loop = NOTIFY_LOOP
+            if not loop or not loop.is_running():
+                return
+            stats = payload.get("stats") or {}
+            action = str(payload.get("action") or "")
+            account_no = payload.get("account_no")
+            account_text = account_name(int(account_no)) if account_no is not None else "—"
+            content = "\n".join([
+                "🏰 <b>إنشاء الكلانات</b>",
+                "",
+                f"المطلوب: <b>{wanted}</b>",
+                f"تم إنشاؤه: <b>{stats.get('_created_now', 0)}</b>",
+                f"الحساب الحالي: <code>{safe_html(account_text)}</code>",
+                "",
+                safe_html(action, 1200),
+                "",
+                f"حسابات مفحوصة: <b>{stats.get('checked', 0)}</b>",
+                f"Login ناجح: <b>{stats.get('login_ok', 0)}</b>",
+                f"بدون كلان: <b>{stats.get('without_squad', 0)}</b>",
+                f"لديها كلان: <b>{stats.get('with_squad', 0)}</b>",
+                f"كلمة مرور خاطئة: <b>{stats.get('bad_password', 0)}</b>",
+                f"غير موجود: <b>{stats.get('missing', 0)}</b>",
+                f"أخطاء: <b>{stats.get('errors', 0)}</b>",
+                f"فشل إنشاء: <b>{stats.get('create_failures', 0)}</b>",
+                f"فشل حذف: <b>{stats.get('delete_failures', 0)}</b>",
+            ])
+            future = asyncio.run_coroutine_threadsafe(
+                progress_message.edit_text(
+                    content, parse_mode="HTML", reply_markup=back_menu("home")
+                ),
+                loop,
+            )
+            try:
+                future.result(timeout=20)
+            except Exception:
+                pass
 
         async def create_job() -> None:
             global CURRENT_CREATE_TASK
             try:
-                created, stats, note = await asyncio.to_thread(create_requested_squads, wanted)
+                created, stats, note = await asyncio.to_thread(
+                    create_requested_squads, wanted, progress_sync
+                )
                 lines = [
                     "🏰 <b>نتيجة إنشاء الكلانات</b>",
                     "",
@@ -1880,27 +2329,39 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     f"غير موجود: <b>{stats['missing']}</b>",
                     f"أخطاء: <b>{stats['errors']}</b>",
                     f"فشل إنشاء: <b>{stats['create_failures']}</b>",
+                    f"فشل حذف: <b>{stats['delete_failures']}</b>",
                 ]
                 if note:
                     lines.extend(["", safe_html(note)])
                 if created:
                     lines.extend(["", "<b>الكلانات الجديدة:</b>"])
-                    for item in created:
+                    for item in created[:45]:
                         lines.append(
-                            f"✅ {safe_html(item['username'])} → "
-                            f"{safe_html(item['squad_name'])} "
-                            f"(<code>{safe_html(item['squad_id'])}</code>)"
+                            f"✅ <code>{safe_html(item['username'])}</code> → "
+                            f"<code>{safe_html(item['squad_name'])}</code> "
+                            f"(ID: <code>{safe_html(item['squad_id'])}</code>)"
                         )
-                for part in chunks("\n".join(lines)):
-                    await update.effective_message.reply_text(
-                        part,
-                        parse_mode="HTML",
-                        reply_markup=main_menu(),
-                    )
+                    if len(created) > 45:
+                        lines.append(
+                            f"... و<b>{len(created)-45}</b> كلان آخر محفوظ في ملف JSON."
+                        )
+                await progress_message.edit_text(
+                    "\n".join(lines),
+                    parse_mode="HTML",
+                    reply_markup=main_menu(),
+                )
             except asyncio.CancelledError:
-                await update.effective_message.reply_text("⏹️ تم إيقاف عملية الإنشاء.")
+                await progress_message.edit_text(
+                    "⏹️ <b>تم إيقاف عملية الإنشاء.</b>",
+                    parse_mode="HTML",
+                    reply_markup=main_menu(),
+                )
             except Exception as exc:
-                await update.effective_message.reply_text(f"❌ خطأ أثناء الإنشاء:\n{safe_html(exc)}")
+                await progress_message.edit_text(
+                    f"❌ <b>خطأ أثناء الإنشاء:</b>\n{safe_html(exc)}",
+                    parse_mode="HTML",
+                    reply_markup=main_menu(),
+                )
 
         CURRENT_CREATE_TASK = asyncio.create_task(create_job())
         return
